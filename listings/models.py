@@ -154,7 +154,9 @@ class Listing(models.Model):
 
     @property
     def image_display_url(self):
-        """URL картинки: своя загрузка или image_url."""
+        """URL картинки: обложка, своя загрузка или image_url."""
+        if self.instagram_cover:
+            return self.instagram_cover.url
         if self.image:
             return self.image.url
         return self.image_url or ''
@@ -176,9 +178,11 @@ class Listing(models.Model):
         return names
 
     def get_gallery_images(self, request):
-        """Список URL фото для галлереи: главное + доп. из ListingImage."""
+        """Список URL фото: обложка, затем фасад и остальные кадры."""
         base = request.scheme + '://' + request.get_host()
         urls = []
+        if self.instagram_cover:
+            urls.append(base + self.instagram_cover.url)
         if self.image:
             urls.append(base + self.image.url)
         elif self.image_url:

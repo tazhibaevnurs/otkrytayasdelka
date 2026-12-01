@@ -23,6 +23,9 @@ def squeeze_unsplash_url(url: str, max_w: int = 720) -> str:
 
 
 def listing_card_image_url(listing) -> str:
+    cover = getattr(listing, 'instagram_cover', None)
+    if cover:
+        return cover.url
     if getattr(listing, 'image_thumbnail', None):
         return listing.image_thumbnail.url
     if listing.image:
