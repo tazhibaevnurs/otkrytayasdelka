@@ -5,6 +5,7 @@ import shutil
 import tempfile
 
 from django.core.cache import cache
+from django.core.files.base import ContentFile
 from django.test import TestCase, override_settings
 from PIL import Image
 
@@ -26,6 +27,7 @@ class FakeClient:
     def __init__(self):
         self.sent = []
         self.downloads = []
+        self.photo_files = []
         self.fail_downloads = False
         self._jpeg = _jpeg_bytes()
 
@@ -34,6 +36,10 @@ class FakeClient:
 
     def send_photo(self, chat_id, file_id, caption='', reply_markup=None):
         self.sent.append(('photo', caption, reply_markup))
+
+    def send_photo_file(self, chat_id, data, filename='cover.jpg', caption='', reply_markup=None):
+        self.sent.append(('photo_file', caption, reply_markup))
+        self.photo_files.append(data)
 
     def send_document(self, chat_id, file_id, caption=''):
         self.sent.append(('document', caption, None))
@@ -183,7 +189,10 @@ class AddListingFlowTests(BotFlowTestCase):
         self.assertIn('Объект успешно опубликован!', texts)
         self.assertIn(f'https://example.kg/catalog/{listing.public_uuid}/', texts)
         session = self.session()
-        self.assertEqual((session.state, session.draft), ('idle', {}))
+        self.assertEqual(session.draft, {})
+        self.assertEqual(session.state, 'ig_preview')
+        self.assertTrue(self.client_tg.photo_files)
+        self.assertIn('Проверьте обложку', self.client_tg.last_text())
         self.assertTrue(ListingChangeLog.objects.filter(listing=listing, action='create', employee=self.employee).exists())
 
     def test_publish_failure_keeps_draft_and_retry_works(self):
@@ -343,14 +352,15 @@ class DeleteListingFlowTests(BotFlowTestCase):
         listing = self.make_listing()
         uuid = listing.public_uuid
         self.press(f'ld:{listing.pk}')
-        self.assertIn('Удалить объект', self.client_tg.last_text())
-        self.assertTrue(self.bot_listings().exists())
+        self.assertIn('Снять объект', self.client_tg.last_text())
+        self.assertTrue(listing.is_published)
 
         self.press(f'ldy:{listing.pk}')
-        self.assertFalse(self.bot_listings().exists())
-        self.assertIn('Объект успешно удалён с сайта.', self.client_tg.last_text())
+        listing.refresh_from_db()
+        self.assertFalse(listing.is_published)
+        self.assertIn('Объект снят с сайта.', self.client_tg.last_text())
         log = ListingChangeLog.objects.get(action='delete')
-        self.assertEqual((log.listing, log.listing_public_uuid, log.employee), (None, uuid, self.employee))
+        self.assertEqual((log.listing_id, log.listing_public_uuid, log.employee), (listing.pk, uuid, self.employee))
 
         response = self.client.get(f'/catalog/{uuid}/')
         self.assertEqual(response.status_code, 404)
@@ -373,3 +383,111 @@ class AccessTests(BotFlowTestCase):
         update['message']['chat']['type'] = 'group'
         self.bot.handle_update(update)
         self.assertEqual(self.client_tg.sent, [])
+
+
+class InstagramBotTests(BotFlowTestCase):
+    def test_cancel_keeps_the_site_card(self):
+        self.fill_draft_to_preview()
+        self.press('d:pub')
+        self.assertEqual(self.session().state, 'ig_preview')
+        self.press('ig:cancel')
+        listing = self.bot_listings().get()
+        self.assertTrue(listing.is_published)
+        self.assertEqual(listing.instagram_media_id, '')
+        self.assertEqual(self.session().state, 'idle')
+        self.assertIn('Карточка на сайте сохранена', self.client_tg.last_text())
+
+    def test_publish_stores_the_post_link(self):
+        from tgbot.tests.test_instagram import FakeInstagram
+
+        self.bot.instagram = FakeInstagram()
+        self.fill_draft_to_preview()
+        self.press('d:pub')
+        self.press('ig:pub')
+        listing = self.bot_listings().get()
+        self.assertEqual(listing.instagram_url, 'https://instagram.com/p/media-1/')
+        self.assertEqual(self.bot.instagram.carousels[0]['children'][0], 'img-1')
+        self.assertIn('Опубликовано в Instagram', self.client_tg.last_text())
+        self.assertEqual(self.session().state, 'idle')
+
+    def test_publish_failure_can_be_retried(self):
+        from tgbot.tests.test_instagram import FakeInstagram
+
+        fake = FakeInstagram()
+        fake.fail_publish = True
+        self.bot.instagram = fake
+        self.fill_draft_to_preview()
+        self.press('d:pub')
+        self.press('ig:pub')
+        self.assertIn('Не удалось опубликовать', self.client_tg.last_text())
+        self.assertEqual(self.session().state, 'ig_preview')
+        self.assertEqual(self.bot_listings().get().instagram_media_id, '')
+
+        fake.fail_publish = False
+        self.press('ig:pub')
+        self.assertEqual(self.bot_listings().get().instagram_media_id, 'media-1')
+
+    def test_without_instagram_client_the_site_card_stays(self):
+        self.fill_draft_to_preview()
+        self.press('d:pub')
+        self.press('ig:pub')
+        self.assertIn('Instagram не подключён', self.client_tg.last_text())
+        self.assertTrue(self.bot_listings().get().is_published)
+        self.assertEqual(self.session().state, 'ig_preview')
+
+    def test_price_change_asks_to_replace_the_post(self):
+        from tgbot.tests.test_instagram import FakeInstagram
+
+        self.bot.instagram = FakeInstagram()
+        listing = self.make_listing()
+        listing.instagram_media_id = 'old-1'
+        listing.instagram_url = 'https://instagram.com/p/old-1/'
+        listing.image.save('facade.jpg', ContentFile(_jpeg_bytes()), save=True)
+        self.press(f'lf:{listing.pk}:price')
+        self.send('87 000')
+        self.press('cf:yes')
+        listing.refresh_from_db()
+        self.assertEqual(listing.price_usd, 87000)
+        self.assertEqual(self.session().state, 'ig_preview')
+        self.assertTrue(self.client_tg.photo_files)
+        self.press('ig:pub')
+        listing.refresh_from_db()
+        self.assertEqual(self.bot.instagram.deleted, ['old-1'])
+        self.assertEqual(listing.instagram_media_id, 'media-1')
+
+    def test_delete_reports_instagram_failure_and_keeps_the_card(self):
+        from tgbot.tests.test_instagram import FakeInstagram
+
+        fake = FakeInstagram()
+        fake.fail_delete = True
+        self.bot.instagram = fake
+        listing = self.make_listing()
+        listing.instagram_media_id = 'old-1'
+        listing.save()
+        self.press(f'ldy:{listing.pk}')
+        listing.refresh_from_db()
+        self.assertTrue(listing.is_published)
+        self.assertEqual(listing.instagram_media_id, 'old-1')
+        self.assertIn('Карточка на сайте оставлена', self.client_tg.last_text())
+
+    def test_delete_removes_the_post_and_archives_the_card(self):
+        from tgbot.tests.test_instagram import FakeInstagram
+
+        self.bot.instagram = FakeInstagram()
+        listing = self.make_listing()
+        listing.instagram_media_id = 'old-1'
+        listing.instagram_url = 'https://instagram.com/p/old-1/'
+        listing.save()
+        self.press(f'ld:{listing.pk}')
+        self.assertIn('с сайта и из Instagram', self.client_tg.last_text())
+        self.press(f'ldy:{listing.pk}')
+        listing.refresh_from_db()
+        self.assertFalse(listing.is_published)
+        self.assertEqual(listing.instagram_media_id, '')
+        self.assertEqual(self.bot.instagram.deleted, ['old-1'])
+        self.assertIn('Объект удалён с сайта и из Instagram', self.client_tg.last_text())
+
+        self.press(f'lr:{listing.pk}')
+        listing.refresh_from_db()
+        self.assertTrue(listing.is_published)
+        self.assertEqual(self.client.get(f'/catalog/{listing.public_uuid}/').status_code, 200)

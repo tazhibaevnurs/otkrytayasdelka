@@ -73,6 +73,14 @@ class Listing(models.Model):
         help_text='Генерируется автоматически при сохранении основного фото.',
     )
     image_url = models.URLField('Ссылка на фото (если не загружено)', blank=True)
+    instagram_media_id = models.CharField('ID поста Instagram', max_length=64, blank=True)
+    instagram_url = models.URLField('Ссылка на пост Instagram', blank=True)
+    instagram_cover = models.ImageField(
+        'Обложка Instagram',
+        upload_to='listings/instagram/',
+        blank=True,
+        null=True,
+    )
     is_published = models.BooleanField('Опубликовано', default=True)
     telegram_author = models.ForeignKey(
         'tgbot.TelegramEmployee',
@@ -163,7 +171,7 @@ class Listing(models.Model):
 
     def media_file_names(self):
         """Имена файлов в хранилище, принадлежащих объекту (основное фото, превью, галерея)."""
-        names = [f.name for f in (self.image, self.image_thumbnail) if f]
+        names = [f.name for f in (self.image, self.image_thumbnail, self.instagram_cover) if f]
         names += [img.image.name for img in self.listingimage_set.all() if img.image]
         return names
 

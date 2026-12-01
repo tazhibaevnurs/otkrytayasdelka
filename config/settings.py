@@ -227,6 +227,9 @@ AI_PRO_GROUP_NAME = os.environ.get('AI_PRO_GROUP_NAME', 'subscription_pro')
 
 # Telegram-бот загрузки объектов (python manage.py run_telegram_bot). Токен — только в .env.
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+# Профессиональный аккаунт Instagram, привязанный к странице Facebook.
+INSTAGRAM_ACCESS_TOKEN = os.environ.get('INSTAGRAM_ACCESS_TOKEN', '').strip()
+INSTAGRAM_USER_ID = os.environ.get('INSTAGRAM_USER_ID', '').strip()
 # Публичный адрес сайта для ссылок, которые бот отправляет сотрудникам.
 SITE_URL = os.environ.get('SITE_URL', 'https://otkrytayasdelka.kg').strip().rstrip('/')
 

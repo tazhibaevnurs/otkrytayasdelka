@@ -5,11 +5,15 @@ from __future__ import annotations
 import html
 import logging
 
+from django.core.files.base import ContentFile
 from django.utils import timezone
 
 from listings.models import Listing, usd_to_kgs
 
 from . import fields as f
+from .cover import CoverError, render_listing_cover
+from .instagram_api import InstagramError
+from .instagram_publish import publish_instagram, replace_instagram_post
 from .models import BotSession, TelegramEmployee
 from .publishing import (
     PublishError,
@@ -17,6 +21,8 @@ from .publishing import (
     listing_url,
     missing_draft_fields,
     publish_draft,
+    replace_gallery,
+    restore_listing,
     update_listing_field,
 )
 from .telegram_api import TelegramAPIError
@@ -54,7 +60,13 @@ STATE_PREVIEW = 'preview'
 STATE_PHOTOS_ORDER = 'add_photos_order'
 STATE_EDIT_INPUT = 'edit_input'
 STATE_EDIT_CONFIRM = 'edit_confirm'
+STATE_IG_PREVIEW = 'ig_preview'
+STATE_IG_DESC = 'ig_desc'
+STATE_IG_COVER = 'ig_cover'
+STATE_IG_PHOTOS = 'ig_photos'
 EDIT_STATES = {STATE_EDIT_INPUT, STATE_EDIT_CONFIRM}
+IG_STATES = {STATE_IG_PREVIEW, STATE_IG_DESC, STATE_IG_COVER, STATE_IG_PHOTOS}
+IG_COVER_FIELDS = {'price', 'area', 'cover'}
 
 # Порядок шагов добавления и признак «шаг пройден» по данным черновика.
 ADD_STEPS = [
@@ -179,8 +191,9 @@ def realtor_contact(listing: Listing) -> str:
 
 
 class Bot:
-    def __init__(self, client):
+    def __init__(self, client, instagram=None):
         self.client = client
+        self.instagram = instagram
 
     # ---------- вход ----------
 
@@ -240,6 +253,9 @@ class Bot:
             return None
         return self._safe(self.client.send_photo, chat_id, photo['file_id'], caption, keyboard)
 
+    def _send_jpeg(self, chat_id, data, caption='', keyboard=None):
+        return self._safe(self.client.send_photo_file, chat_id, data, 'cover.jpg', caption, keyboard)
+
     def _send_photos(self, chat_id, photos, numbered=False):
         """Отправляет фото альбомами по 10 (Telegram не смешивает photo и document в одном альбоме)."""
         groups, current = [], []
@@ -280,7 +296,7 @@ class Bot:
         if menu == MENU_ADD:
             return self._menu_add(session)
         if menu:
-            if session.state in EDIT_STATES:
+            if session.state in EDIT_STATES or session.state in IG_STATES:
                 self._reset_state(session)
             mode = {MENU_MY: 'l', MENU_EDIT: 'e', MENU_DELETE: 'x'}[menu]
             return self._show_listing_list(session, mode, 0)
@@ -294,6 +310,12 @@ class Bot:
             return self._on_gallery_photo(session, photo, group_id)
         if state == STATE_EDIT_INPUT:
             return self._on_edit_input(session, text, photo, message.get('text') or '')
+        if state == STATE_IG_COVER:
+            return self._on_ig_cover(session, photo)
+        if state == STATE_IG_PHOTOS:
+            return self._on_ig_photos(session, photo, group_id)
+        if state == STATE_IG_DESC:
+            return self._on_ig_description(session, message.get('text') or '')
 
         if photo and group_id and group_id == session.context.get('last_group'):
             return None
@@ -309,12 +331,19 @@ class Bot:
                 '👇 Проверьте карточку и выберите действие.',
                 self._preview_keyboard(),
             )
+        if state == STATE_IG_PREVIEW:
+            listing = self._listing_from_context(session)
+            return self._send(
+                session.chat_id,
+                '👇 Проверьте обложку и выберите действие.',
+                self._ig_keyboard(listing) if listing else None,
+            )
         if state == STATE_EDIT_CONFIRM:
             return self._send(session.chat_id, '👆 Подтвердите или отмените изменение кнопками выше.')
         return self._send_main_menu(session, 'Выберите действие в меню ниже 👇')
 
     def _cmd_start(self, session):
-        if session.state in EDIT_STATES:
+        if session.state in EDIT_STATES or session.state in IG_STATES:
             self._reset_state(session)
         text = (
             f'👋 Здравствуйте, <b>{esc(session.employee.full_name)}</b>!\n'
@@ -322,13 +351,16 @@ class Bot:
             '➕ <b>Добавить объект</b> — новая карточка\n'
             '📋 <b>Мои объекты</b> — список опубликованных\n'
             '✏️ <b>Редактировать</b> — цена, описание, фото и др.\n'
-            '🗑 <b>Удалить</b> — снять объект с сайта'
+            '🗑 <b>Удалить</b> — снять объект с сайта и из Instagram'
         )
         if session.draft:
             text += '\n\n📝 У вас есть незавершённая карточка — нажмите «Добавить объект», чтобы продолжить.'
         self._send_main_menu(session, text)
 
     def _cmd_cancel(self, session):
+        if session.state in IG_STATES:
+            self._reset_state(session)
+            return self._send_main_menu(session, 'Публикация в Instagram отменена. Карточка на сайте сохранена.')
         had_draft = bool(session.draft) and (session.state in ADD_STATES or session.state == STATE_PREVIEW)
         self._reset_state(session)
         if had_draft:
@@ -588,14 +620,13 @@ class Bot:
         emp.default_realtor_phone = listing.realtor_phone
         emp.save(update_fields=['default_realtor_name', 'default_realtor_phone'])
         session.draft = {}
-        self._reset_state(session)
         url = listing_url(listing)
         self._send(
             session.chat_id,
             f'🎉 <b>Объект успешно опубликован!</b>\n\n🏷 {esc(listing.title)}\n🔗 {esc(url)}',
             inline([[('🌐 Открыть на сайте', f'url:{url}')]]),
         )
-        self._send_main_menu(session, 'Что делаем дальше? 👇')
+        return self._offer_instagram(session, listing)
 
     # ---------- callback-кнопки ----------
 
@@ -658,6 +689,15 @@ class Bot:
             return self._do_delete(session, arg)
         if action == 'ldn':
             return self._send(session.chat_id, '↩️ Удаление отменено.')
+        if action == 'lr':
+            return self._do_restore(session, arg)
+        if action == 'igo':
+            listing = self._get_listing(session, arg)
+            if listing:
+                return self._offer_instagram(session, listing)
+            return None
+        if action == 'ig':
+            return self._on_ig_action(session, arg)
 
         return self._send(session.chat_id, stale)
 
@@ -742,8 +782,11 @@ class Bot:
             )
         pages = (total + LIST_PAGE_SIZE - 1) // LIST_PAGE_SIZE
         page = max(0, min(page, pages - 1))
-        items = qs.only('pk', 'title', 'price')[page * LIST_PAGE_SIZE:(page + 1) * LIST_PAGE_SIZE]
-        rows = [[(f'{item.title} — {item.price}'[:60], f'obj:{mode}:{item.pk}')] for item in items]
+        items = qs.only('pk', 'title', 'price', 'is_published')[page * LIST_PAGE_SIZE:(page + 1) * LIST_PAGE_SIZE]
+        rows = []
+        for item in items:
+            label = item.title if item.is_published else f'Архив · {item.title}'
+            rows.append([(f'{label} — {item.price}'[:60], f'obj:{mode}:{item.pk}')])
         nav = []
         if page > 0:
             nav.append(('← Назад', f'lst:{mode}:{page - 1}'))
@@ -768,9 +811,13 @@ class Bot:
             f'🚪 {listing.rooms} комн. · 📐 {listing.area} м² · 🏢 {esc(listing.object_kind_label)}',
             f'💵 <b>{price_line(listing.price_usd, listing.price)}</b>',
         ]
+        if not listing.is_published:
+            lines.insert(0, '📦 <b>В архиве</b>')
         if realtor_contact(listing):
             lines.append(f'👤 {esc(realtor_contact(listing))}')
         lines += [DIVIDER, f'🕒 Опубликовано/обновлено: {updated}', f'🔗 {esc(listing_url(listing))}']
+        if listing.instagram_url:
+            lines.append(f'📸 {esc(listing.instagram_url)}')
         return '\n'.join(lines)
 
     def _open_listing(self, session, mode, pk):
@@ -781,10 +828,16 @@ class Bot:
         listing = self._get_listing(session, pk)
         if not listing:
             return None
-        keyboard = inline([
-            [('✏️ Редактировать', f'le:{listing.pk}'), ('🗑 Удалить', f'ld:{listing.pk}')],
-            [('🌐 Открыть на сайте', f'url:{listing_url(listing)}')],
-        ])
+        if not listing.is_published:
+            keyboard = inline([[('↩️ Вернуть на сайт', f'lr:{listing.pk}')]])
+        else:
+            rows = [
+                [('✏️ Редактировать', f'le:{listing.pk}'), ('🗑 Удалить', f'ld:{listing.pk}')],
+                [('🌐 Открыть на сайте', f'url:{listing_url(listing)}')],
+            ]
+            if not listing.instagram_media_id:
+                rows.append([('📸 Опубликовать в Instagram', f'igo:{listing.pk}')])
+            keyboard = inline(rows)
         self._send(session.chat_id, self._listing_caption(listing), keyboard)
 
     def _show_listing_edit_menu(self, session, pk):
@@ -908,6 +961,10 @@ class Bot:
             f'✅ {messages[field]}\n\n🔗 {esc(url)}',
             inline([[('🌐 Открыть на сайте', f'url:{url}')]]),
         )
+        listing.refresh_from_db()
+        if field in IG_COVER_FIELDS and listing.instagram_media_id:
+            return self._offer_instagram(session, listing)
+        return None
 
     # ---------- удаление ----------
 
@@ -915,12 +972,21 @@ class Bot:
         listing = self._get_listing(session, pk)
         if not listing:
             return None
+        had_post = bool(listing.instagram_media_id)
+        if had_post:
+            question = (
+                f'Вы действительно хотите удалить объект «<b>{esc(listing.title)}</b>» '
+                'с сайта и из Instagram?'
+            )
+        else:
+            question = (
+                f'Снять объект «<b>{esc(listing.title)}</b>» с сайта?\n\n'
+                'Карточка уйдёт в архив, её можно будет вернуть.'
+            )
         self._send(
             session.chat_id,
-            f'🗑 Удалить объект «<b>{esc(listing.title)}</b>» с сайта?\n\n'
-            'Объект и его фотографии будут удалены, он исчезнет из каталога и поиска.\n'
-            '⚠️ <b>Это действие нельзя отменить.</b>',
-            inline([[('🗑 Да, удалить', f'ldy:{listing.pk}'), ('← Отмена', 'ldn')]]),
+            f'🗑 {question}',
+            inline([[('Подтвердить удаление', f'ldy:{listing.pk}'), ('Отменить', 'ldn')]]),
         )
 
     def _do_delete(self, session, pk):
@@ -928,8 +994,169 @@ class Bot:
         if not listing:
             return None
         try:
-            delete_listing(session.employee, listing)
+            had_post = delete_listing(session.employee, listing, self.instagram)
         except PublishError as e:
             return self._send(session.chat_id, f'❌ Ошибка: {esc(e)}', inline([[('🔁 Повторить', f'ldy:{pk}')]]))
         self._reset_state(session)
-        self._send_main_menu(session, '✅ Объект успешно удалён с сайта.')
+        if had_post:
+            text = '✅ Объект удалён с сайта и из Instagram.'
+        else:
+            text = '✅ Объект снят с сайта. Его можно вернуть из списка «Мои объекты».'
+        self._send_main_menu(session, text)
+
+    def _do_restore(self, session, pk):
+        listing = self._get_listing(session, pk)
+        if not listing:
+            return None
+        try:
+            restore_listing(session.employee, listing)
+        except PublishError as e:
+            return self._send(session.chat_id, f'❌ Ошибка: {esc(e)}')
+        listing.refresh_from_db()
+        url = listing_url(listing)
+        self._send(
+            session.chat_id,
+            f'✅ Карточка снова на сайте.\n\n🔗 {esc(url)}',
+            inline([[('🌐 Открыть на сайте', f'url:{url}'), ('📸 Опубликовать в Instagram', f'igo:{listing.pk}')]]),
+        )
+
+    # ---------- Instagram ----------
+
+    def _listing_from_context(self, session) -> Listing | None:
+        return self._get_listing(session, (session.context or {}).get('listing_id'))
+
+    def _ig_keyboard(self, listing: Listing):
+        publish = 'Заменить пост в Instagram' if listing.instagram_media_id else 'Опубликовать в Instagram'
+        return inline([
+            [(publish, 'ig:pub')],
+            [('Изменить обложку', 'ig:cover'), ('Изменить фотографии', 'ig:photos')],
+            [('Изменить описание', 'ig:desc')],
+            [('Отменить публикацию', 'ig:cancel')],
+        ])
+
+    def _offer_instagram(self, session, listing: Listing):
+        if not listing.image:
+            self._reset_state(session)
+            return self._send_main_menu(session, 'У объекта нет фото фасада, обложку для Instagram собрать нельзя.')
+        try:
+            with listing.image.open('rb') as handle:
+                photo = handle.read()
+            jpeg = render_listing_cover(listing, photo)
+        except CoverError as e:
+            self._reset_state(session)
+            self._send(session.chat_id, f'⚠️ Обложка для Instagram не собрана: {esc(e)}')
+            return self._send_main_menu(session, 'Карточка на сайте сохранена.')
+        listing.instagram_cover.save(f'{listing.public_uuid.hex}.jpg', ContentFile(jpeg), save=False)
+        listing.save(update_fields=['instagram_cover'])
+        session.state = STATE_IG_PREVIEW
+        session.context = {'listing_id': listing.pk}
+        self._send_jpeg(session.chat_id, jpeg, 'Обложка для Instagram')
+        self._send(session.chat_id, 'Проверьте обложку перед публикацией.', self._ig_keyboard(listing))
+
+    def _on_ig_action(self, session, arg):
+        if session.state not in IG_STATES and arg != 'cancel':
+            return self._send(session.chat_id, '⌛ Эта кнопка уже неактуальна. Нажмите /start, чтобы открыть меню.')
+        if arg == 'cancel':
+            self._reset_state(session)
+            return self._send_main_menu(session, 'Публикация в Instagram отменена. Карточка на сайте сохранена.')
+        listing = self._listing_from_context(session)
+        if not listing:
+            return self._reset_state(session)
+        if arg == 'pub':
+            return self._publish_instagram(session, listing)
+        if arg == 'cover':
+            session.state = STATE_IG_COVER
+            return self._send(session.chat_id, '📸 Отправьте новое фото фасада. Оно станет фоном обложки и главным фото на сайте.')
+        if arg == 'photos':
+            session.state = STATE_IG_PHOTOS
+            session.context = {'listing_id': listing.pk, 'photos': []}
+            return self._send(
+                session.chat_id,
+                '🖼 Отправьте фотографии для карусели. Обложка останется первым кадром.',
+                inline([[('Далее →', 'ig:photos_done')]]),
+            )
+        if arg == 'photos_done':
+            return self._finish_ig_photos(session, listing)
+        if arg == 'desc':
+            session.state = STATE_IG_DESC
+            return self._send(session.chat_id, '📝 Отправьте новое описание одним сообщением. Оно попадёт и на сайт, и в подпись поста.')
+        return None
+
+    def _publish_instagram(self, session, listing: Listing):
+        if self.instagram is None:
+            return self._send(
+                session.chat_id,
+                '⚠️ Instagram не подключён. Администратору нужно указать токен аккаунта на сервере.',
+                self._ig_keyboard(listing),
+            )
+        try:
+            if listing.instagram_media_id:
+                url = replace_instagram_post(self.instagram, listing)
+            else:
+                url = publish_instagram(self.instagram, listing)
+        except InstagramError as e:
+            return self._send(
+                session.chat_id,
+                f'❌ Не удалось опубликовать в Instagram: {esc(e)}',
+                inline([[('🔁 Повторить', 'ig:pub')], [('Отменить публикацию', 'ig:cancel')]]),
+            )
+        self._reset_state(session)
+        self._send_main_menu(session, f'✅ Опубликовано в Instagram.\n\n📸 {esc(url)}')
+
+    def _on_ig_cover(self, session, photo):
+        if not photo:
+            return self._send(session.chat_id, '📸 Отправьте, пожалуйста, фото.')
+        listing = self._listing_from_context(session)
+        if not listing:
+            return self._reset_state(session)
+        try:
+            update_listing_field(self.client, session.employee, listing, 'cover', photo)
+        except PublishError as e:
+            return self._send(session.chat_id, f'❌ Ошибка: {esc(e)}')
+        listing.refresh_from_db()
+        return self._offer_instagram(session, listing)
+
+    def _on_ig_description(self, session, raw_text):
+        listing = self._listing_from_context(session)
+        if not listing:
+            return self._reset_state(session)
+        try:
+            text = f.clean_description(raw_text)
+            update_listing_field(self.client, session.employee, listing, 'description', text)
+        except f.FieldError as e:
+            return self._send(session.chat_id, f'⚠️ {esc(e)}')
+        except PublishError as e:
+            return self._send(session.chat_id, f'❌ Ошибка: {esc(e)}')
+        listing.refresh_from_db()
+        return self._offer_instagram(session, listing)
+
+    def _on_ig_photos(self, session, photo, group_id):
+        if not photo:
+            return self._send(
+                session.chat_id,
+                '🖼 Отправьте фото или нажмите «Далее».',
+                inline([[('Далее →', 'ig:photos_done')]]),
+            )
+        photos = session.context.setdefault('photos', [])
+        if len(photos) >= f.MAX_PHOTOS:
+            return self._send(session.chat_id, f'⚠️ Можно загрузить не больше {f.MAX_PHOTOS} фото. Нажмите «Далее».')
+        photos.append(photo)
+        if group_id and group_id == session.context.get('last_group'):
+            return None
+        session.context['last_group'] = group_id
+        return self._send(
+            session.chat_id,
+            f'✅ Фото добавлено. Всего: <b>{len(photos)}</b>.',
+            inline([[('Далее →', 'ig:photos_done')]]),
+        )
+
+    def _finish_ig_photos(self, session, listing: Listing):
+        photos = session.context.get('photos') or []
+        if not photos:
+            return self._send(session.chat_id, '⚠️ Сначала отправьте хотя бы одно фото.')
+        try:
+            replace_gallery(self.client, session.employee, listing, photos)
+        except PublishError as e:
+            return self._send(session.chat_id, f'❌ Ошибка: {esc(e)}')
+        listing.refresh_from_db()
+        return self._offer_instagram(session, listing)

@@ -68,6 +68,44 @@ class TelegramClient:
             payload['reply_markup'] = reply_markup
         return self.call('sendPhoto', payload)
 
+    def send_photo_file(self, chat_id: int, data: bytes, filename: str = 'cover.jpg', caption: str = '', reply_markup: dict | None = None):
+        boundary = '----tgbotcover'
+        chunks = []
+
+        def field(name, value):
+            chunks.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+            )
+
+        field('chat_id', str(chat_id))
+        if caption:
+            field('caption', caption)
+            field('parse_mode', 'HTML')
+        if reply_markup:
+            field('reply_markup', json.dumps(reply_markup, ensure_ascii=False))
+        chunks.append(
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="{filename}"\r\n'
+                f'Content-Type: image/jpeg\r\n\r\n'
+            ).encode() + data + b'\r\n'
+        )
+        chunks.append(f'--{boundary}--\r\n'.encode())
+        request = urllib.request.Request(
+            f'{API_BASE}/bot{self._token}/sendPhoto',
+            data=b''.join(chunks),
+            headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                body = json.loads(response.read().decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            raise TelegramAPIError(f'sendPhoto: HTTP {e.code}') from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise TelegramAPIError(f'sendPhoto: {e}') from None
+        if not body.get('ok'):
+            raise TelegramAPIError(f"sendPhoto: {body.get('description', 'unknown error')}")
+        return body.get('result')
+
     def send_document(self, chat_id: int, file_id: str, caption: str = ''):
         return self.call(
             'sendDocument',

@@ -9,6 +9,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import close_old_connections
 
 from tgbot.handlers import Bot
+from tgbot.instagram_api import InstagramClient
 from tgbot.telegram_api import TelegramAPIError, TelegramClient
 
 logger = logging.getLogger('tgbot')
@@ -23,7 +24,10 @@ class Command(BaseCommand):
             raise CommandError('Задайте переменную окружения TELEGRAM_BOT_TOKEN.')
 
         client = TelegramClient(token)
-        bot = Bot(client)
+        instagram = None
+        if settings.INSTAGRAM_ACCESS_TOKEN and settings.INSTAGRAM_USER_ID:
+            instagram = InstagramClient(settings.INSTAGRAM_ACCESS_TOKEN, settings.INSTAGRAM_USER_ID)
+        bot = Bot(client, instagram)
         self._stop = False
 
         def _request_stop(signum, frame):

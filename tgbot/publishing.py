@@ -18,6 +18,7 @@ from listings.models import Listing, ListingImage
 from listings.upload_validation import ALLOWED_IMAGE_EXTENSIONS, validate_gallery_image_file
 
 from .fields import compose_address, format_usd
+from .instagram_api import InstagramError
 from .models import ListingChangeLog, TelegramEmployee
 from .telegram_api import TelegramAPIError
 
@@ -196,13 +197,70 @@ def update_listing_field(client, employee: TelegramEmployee, listing: Listing, f
     return old, new
 
 
-def delete_listing(employee: TelegramEmployee, listing: Listing) -> None:
-    files = listing.media_file_names()
+def delete_listing(employee: TelegramEmployee, listing: Listing, instagram=None) -> bool:
+    """Снимает пост Instagram, если он есть, и прячет карточку с сайта. Файлы остаются.
+
+    Возвращает True, если вместе с сайтом удалён пост Instagram.
+    """
+    had_post = bool(listing.instagram_media_id)
+    if had_post:
+        if instagram is None:
+            raise PublishError(
+                'У объекта есть пост в Instagram, но аккаунт не подключён. Карточка на сайте оставлена.'
+            )
+        try:
+            instagram.delete_media(listing.instagram_media_id)
+        except InstagramError as e:
+            raise PublishError(
+                f'Не удалось удалить пост в Instagram: {e}. Карточка на сайте оставлена.'
+            ) from None
+        listing.instagram_media_id = ''
+        listing.instagram_url = ''
+    listing.is_published = False
     try:
         with transaction.atomic():
+            listing.save(update_fields=[
+                'is_published', 'instagram_media_id', 'instagram_url', 'updated_at',
+            ])
             _log(listing, employee, ListingChangeLog.ACTION_DELETE, old=listing_url(listing))
-            listing.delete()
-            _delete_files_on_commit(files)
     except Exception:
-        logger.exception('tgbot: ошибка удаления объекта %s', listing.pk)
-        raise PublishError('Не удалось удалить объект с сайта.') from None
+        logger.exception('tgbot: ошибка снятия объекта %s', listing.pk)
+        if had_post:
+            raise PublishError(
+                'Пост в Instagram удалён, но снять карточку с сайта не удалось. Повторите снятие.'
+            ) from None
+        raise PublishError('Не удалось снять объект с сайта.') from None
+    return had_post
+
+
+def restore_listing(employee: TelegramEmployee, listing: Listing) -> None:
+    """Возвращает карточку в каталог. Пост в Instagram сам не создаётся."""
+    try:
+        with transaction.atomic():
+            listing.is_published = True
+            listing.published_at = timezone.now()
+            listing.save(update_fields=['is_published', 'published_at', 'updated_at'])
+            _log(listing, employee, ListingChangeLog.ACTION_UPDATE, field='restore', new=listing_url(listing))
+    except Exception:
+        logger.exception('tgbot: ошибка восстановления объекта %s', listing.pk)
+        raise PublishError('Не удалось вернуть объект на сайт.') from None
+
+
+def replace_gallery(client, employee: TelegramEmployee, listing: Listing, photos: list[dict]) -> None:
+    """Заменяет дополнительные фото объекта, не трогая обложку сайта."""
+    contents = [_download_image(client, photo) for photo in photos]
+    old_names = [image.image.name for image in listing.listingimage_set.all() if image.image]
+    try:
+        with transaction.atomic():
+            listing.listingimage_set.all().delete()
+            for order, content in enumerate(contents, start=1):
+                image = ListingImage(listing=listing, order=order)
+                image.image.save(content.name, content, save=False)
+                image.save()
+            listing.published_at = timezone.now()
+            listing.save(update_fields=['published_at', 'updated_at'])
+            _log(listing, employee, ListingChangeLog.ACTION_UPDATE, field='photos', new=str(len(contents)))
+            _delete_files_on_commit(old_names)
+    except Exception:
+        logger.exception('tgbot: ошибка замены галереи %s', listing.pk)
+        raise PublishError('Не удалось сохранить фотографии.') from None
