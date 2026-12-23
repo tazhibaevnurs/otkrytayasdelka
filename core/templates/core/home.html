@@ -266,9 +266,9 @@
           <source src="{{ review.video_url }}">
         </video>
         {% elif review.image %}
-        <img src="{{ review.image.url }}" alt="{{ review.author_name }}" class="relative z-0 w-full h-52 object-cover rounded-xl border border-champagne/20 mb-4">
+        <img src="{{ review.image.url }}" alt="{{ review.author_name }}" class="review-photo relative z-0 mb-4" loading="lazy" decoding="async">
         {% elif review.image_url %}
-        <img src="{{ review.image_url }}" alt="{{ review.author_name }}" class="relative z-0 w-full h-52 object-cover rounded-xl border border-champagne/20 mb-4">
+        <img src="{{ review.image_url }}" alt="{{ review.author_name }}" class="review-photo relative z-0 mb-4" loading="lazy" decoding="async">
         {% endif %}
         {% if review.text %}
         <p class="text-ivory/90 text-sm sm:text-base leading-relaxed pr-12">{{ review.text }}</p>

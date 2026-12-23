@@ -4,6 +4,7 @@
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
+from core.models import Review
 from listings.models import Listing
 
 # Тестовый клиент Django по умолчанию шлёт Host: testserver — должен быть в ALLOWED_HOSTS.
@@ -79,6 +80,18 @@ class PublicPagesSmokeTests(TestCase):
         # В репозитории — static/img/logo.png (основной логотип)
         self.assertEqual(r.content[:4], b'\x89PNG', msg='Ожидается PNG из static/img/logo.png')
         self.assertIn('png', (r.get('Content-Type') or '').lower())
+
+    def test_review_photo_keeps_natural_frame(self):
+        Review.objects.create(
+            author_name='Клиент',
+            text='Спасибо за сделку.',
+            image_url='https://example.com/review.jpg',
+            is_active=True,
+        )
+        r = self.client.get('/')
+        self.assertContains(r, 'class="review-photo')
+        self.assertContains(r, 'https://example.com/review.jpg')
+        self.assertNotContains(r, 'h-52 object-cover')
 
     def test_static_pages_return_200(self):
         for path in (

@@ -661,3 +661,15 @@ html[data-theme="light"] .catalog-dual-slider__rail {
 html[data-theme="light"] .catalog-dual-slider__thumb {
   background: #faf8f5;
 }
+
+/* Рамка отзыва повторяет пропорции фото, без обрезки скриншота */
+.review-photo {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+  object-fit: contain;
+  border-radius: 0.75rem;
+  border: 1px solid rgba(201, 168, 76, 0.2);
+  background: rgba(42, 42, 53, 0.2);
+}
