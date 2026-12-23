@@ -319,6 +319,72 @@ class EditListingFlowTests(BotFlowTestCase):
         self.assertTrue(listing.image.name.startswith('listings/tg_'))
         self.assertEqual(self.client_tg.downloads, ['newcover'])
 
+    def _cover_bytes(self, listing):
+        listing.refresh_from_db()
+        with listing.instagram_cover.open('rb') as handle:
+            return handle.read()
+
+    def _publish_without_instagram(self):
+        self.fill_draft_to_preview()
+        self.press('d:pub')
+        self.press('ig:cancel')
+        listing = self.bot_listings().get()
+        self.assertTrue(listing.instagram_cover)
+        self.assertEqual(listing.instagram_media_id, '')
+        return listing
+
+    def test_price_edit_rebuilds_site_cover_without_instagram_post(self):
+        listing = self._publish_without_instagram()
+        before = self._cover_bytes(listing)
+
+        self.press(f'lf:{listing.pk}:price')
+        self.send('87 000')
+        self.press('cf:yes')
+
+        listing.refresh_from_db()
+        self.assertEqual(listing.price_usd, 87000)
+        self.assertNotEqual(self._cover_bytes(listing), before)
+        self.assertEqual(Image.open(io.BytesIO(self._cover_bytes(listing))).size, (1080, 810))
+        self.assertEqual(self.session().state, 'idle')
+        self.assertIn('Цена успешно изменена', '\n'.join(self.client_tg.texts()))
+
+    def test_area_edit_rebuilds_site_cover(self):
+        listing = self._publish_without_instagram()
+        before = self._cover_bytes(listing)
+
+        self.press(f'lf:{listing.pk}:area')
+        self.send('72')
+        self.press('cf:yes')
+
+        listing.refresh_from_db()
+        self.assertEqual(listing.area, 72)
+        self.assertNotEqual(self._cover_bytes(listing), before)
+        self.assertEqual(self.session().state, 'idle')
+
+    def test_cover_photo_edit_rebuilds_branded_cover(self):
+        listing = self._publish_without_instagram()
+        listing.instagram_cover.save('stale.jpg', ContentFile(_jpeg_bytes()), save=True)
+        self.assertEqual(Image.open(io.BytesIO(self._cover_bytes(listing))).size, (64, 48))
+
+        self.press(f'lf:{listing.pk}:cover')
+        self.send(photo='newcover')
+        self.press('cf:yes')
+
+        listing.refresh_from_db()
+        self.assertTrue(listing.image.name.startswith('listings/tg_'))
+        self.assertEqual(Image.open(io.BytesIO(self._cover_bytes(listing))).size, (1080, 810))
+        self.assertEqual(self.session().state, 'idle')
+
+    def test_description_edit_keeps_existing_cover(self):
+        listing = self._publish_without_instagram()
+        before = self._cover_bytes(listing)
+
+        self.press(f'lf:{listing.pk}:description')
+        self.send('Новое описание')
+        self.press('cf:yes')
+
+        self.assertEqual(self._cover_bytes(listing), before)
+
     def test_cancel_edit_keeps_value(self):
         listing = self.make_listing()
         self.press(f'lf:{listing.pk}:title')

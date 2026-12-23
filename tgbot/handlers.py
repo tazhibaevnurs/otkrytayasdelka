@@ -962,8 +962,8 @@ class Bot:
             inline([[('🌐 Открыть на сайте', f'url:{url}')]]),
         )
         listing.refresh_from_db()
-        if field in IG_COVER_FIELDS and listing.instagram_media_id:
-            return self._offer_instagram(session, listing)
+        if field in IG_COVER_FIELDS:
+            return self._refresh_cover_after_edit(session, listing)
         return None
 
     # ---------- удаление ----------
@@ -1034,20 +1034,39 @@ class Bot:
             [('Отменить публикацию', 'ig:cancel')],
         ])
 
+    def _save_listing_cover(self, listing: Listing) -> bytes:
+        if not listing.image:
+            raise CoverError('У объекта нет фото фасада, обложку собрать нельзя.')
+        with listing.image.open('rb') as handle:
+            photo = handle.read()
+        jpeg = render_listing_cover(listing, photo)
+        listing.instagram_cover.save(f'{listing.public_uuid.hex}.jpg', ContentFile(jpeg), save=False)
+        listing.save(update_fields=['instagram_cover'])
+        return jpeg
+
+    def _refresh_cover_after_edit(self, session, listing: Listing):
+        """Пересобирает обложку сайта после правки цены, площади или фасада."""
+        if listing.instagram_media_id:
+            return self._offer_instagram(session, listing)
+        if not listing.instagram_cover:
+            return None
+        try:
+            jpeg = self._save_listing_cover(listing)
+        except CoverError as e:
+            return self._send(session.chat_id, f'⚠️ Обложка на сайте не обновлена: {esc(e)}')
+        self._send_jpeg(session.chat_id, jpeg, 'Обложка на сайте обновлена.')
+        return None
+
     def _offer_instagram(self, session, listing: Listing):
         if not listing.image:
             self._reset_state(session)
             return self._send_main_menu(session, 'У объекта нет фото фасада, обложку для Instagram собрать нельзя.')
         try:
-            with listing.image.open('rb') as handle:
-                photo = handle.read()
-            jpeg = render_listing_cover(listing, photo)
+            jpeg = self._save_listing_cover(listing)
         except CoverError as e:
             self._reset_state(session)
             self._send(session.chat_id, f'⚠️ Обложка для Instagram не собрана: {esc(e)}')
             return self._send_main_menu(session, 'Карточка на сайте сохранена.')
-        listing.instagram_cover.save(f'{listing.public_uuid.hex}.jpg', ContentFile(jpeg), save=False)
-        listing.save(update_fields=['instagram_cover'])
         session.state = STATE_IG_PREVIEW
         session.context = {'listing_id': listing.pk}
         self._send_jpeg(session.chat_id, jpeg, 'Обложка для Instagram')
