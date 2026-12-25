@@ -14,15 +14,17 @@ from .fields import format_kgs, format_usd
 
 WIDTH = 1080
 HEIGHT = 810
-MARGIN = 68
-TEXT_WIDTH = 640
+MARGIN = 280
+TEXT_WIDTH = 720
 OVERLAY_ALPHA = int(255 * 0.40)
+LOGO_SIZE = 68
 
 WHITE = (255, 255, 255, 255)
 YELLOW = (254, 208, 58, 255)
 INK = (20, 20, 20, 255)
 
-FONT_PATH = Path(settings.BASE_DIR) / 'static' / 'fonts' / 'Montserrat-Bold.ttf'
+FONT_BOLD = Path(settings.BASE_DIR) / 'static' / 'fonts' / 'Montserrat-Bold.ttf'
+FONT_REGULAR = Path(settings.BASE_DIR) / 'static' / 'fonts' / 'Montserrat-Regular.ttf'
 LOGO_PATH = Path(settings.BASE_DIR) / 'static' / 'img' / 'brand' / 'logo-mark.png'
 
 STATUS = 'Продается'
@@ -75,12 +77,12 @@ def render_listing_cover(listing: Listing, photo: bytes) -> bytes:
 
 def render_cover(photo: bytes, text: dict) -> bytes:
     try:
-        font_title = _font(72)
-        font_status = _font(32)
-        font_address = _font(34)
-        font_area = _font(42)
-        font_price = _font(48)
-        font_kgs = _font(34)
+        font_title = _font(FONT_BOLD, 58)
+        font_status = _font(FONT_REGULAR, 40)
+        font_address = _font(FONT_REGULAR, 40)
+        font_area = _font(FONT_REGULAR, 40)
+        font_price = _font(FONT_BOLD, 56)
+        font_kgs = _font(FONT_REGULAR, 38)
     except OSError as e:
         raise CoverError('Не найден шрифт обложки.') from e
 
@@ -89,33 +91,38 @@ def render_cover(photo: bytes, text: dict) -> bytes:
     image = Image.alpha_composite(base, shade)
     draw = ImageDraw.Draw(image)
 
-    y = 48
+    y = 87
     logo = _logo()
     if logo is not None:
-        image.paste(logo, (MARGIN, y), logo)
-        y += logo.height + 28
+        image.paste(logo, (MARGIN + 5, y), logo)
 
+    y = 168
     for line in text['title']:
         draw.text((MARGIN, y), line, font=font_title, fill=WHITE)
-        y += _line_height(font_title)
-    y += 6
-    draw.text((MARGIN, y), text['status'], font=font_status, fill=YELLOW)
-    y += _line_height(font_status) + 18
-
-    for line in _address_lines(text['address'], font_address, TEXT_WIDTH):
-        draw.text((MARGIN, y), line, font=font_address, fill=WHITE)
-        y += _line_height(font_address)
+        y += 56
     y += 8
+    draw.text((MARGIN, y), text['status'], font=font_status, fill=YELLOW)
+
+    address_lines = _address_lines(text['address'], font_address, TEXT_WIDTH)
+    y += 168 if len(address_lines) < 2 else 134
+    for line in address_lines:
+        draw.text((MARGIN, y), line, font=font_address, fill=WHITE)
+        y += 48
+    if address_lines:
+        y += 6
     draw.text((MARGIN, y), text['area'], font=font_area, fill=WHITE)
-    y += _line_height(font_area) + 16
+    y += 50
 
     price = text['price_usd']
     text_width = font_price.getlength(price)
-    pad_x, pad_y = 22, 8
-    box = [MARGIN, y, MARGIN + text_width + pad_x * 2, y + _line_height(font_price) + pad_y]
-    draw.rounded_rectangle(box, radius=16, fill=YELLOW)
-    draw.text((MARGIN + pad_x, y + 2), price, font=font_price, fill=INK)
-    y = box[3] + 10
+    pad_x = 22
+    badge_h = 84
+    box = [MARGIN - pad_x, y, MARGIN + text_width + pad_x, y + badge_h]
+    draw.rounded_rectangle(box, radius=28, fill=YELLOW)
+    price_box = draw.textbbox((0, 0), price, font=font_price)
+    price_h = price_box[3] - price_box[1]
+    draw.text((MARGIN, y + (badge_h - price_h) / 2 - price_box[1]), price, font=font_price, fill=INK)
+    y = box[3] + 16
     draw.text((MARGIN, y), text['price_kgs'], font=font_kgs, fill=WHITE)
 
     out = io.BytesIO()
@@ -123,19 +130,18 @@ def render_cover(photo: bytes, text: dict) -> bytes:
     return out.getvalue()
 
 
-def _font(size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(FONT_PATH), size=size)
-
-
-def _line_height(font: ImageFont.FreeTypeFont) -> int:
-    return font.size + 8
+def _font(path: Path, size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(str(path), size=size)
 
 
 def _logo():
     if not LOGO_PATH.is_file():
         return None
     logo = Image.open(LOGO_PATH).convert('RGBA')
-    logo.thumbnail((104, 104), Image.Resampling.LANCZOS)
+    bbox = logo.getbbox()
+    if bbox:
+        logo = logo.crop(bbox)
+    logo.thumbnail((LOGO_SIZE, LOGO_SIZE), Image.Resampling.LANCZOS)
     return logo
 
 

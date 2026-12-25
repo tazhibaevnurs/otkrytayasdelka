@@ -71,6 +71,8 @@ class CoverRenderTests(TestCase):
         self.assertEqual(image.format, 'JPEG')
         self.assertEqual(image.size, (1080, 810))
         self.assertTrue(_has_yellow(image))
+        self.assertGreaterEqual(_title_left(image), 260)
+        self.assertLess(_title_left(image), 310)
 
     def test_listing_render_uses_saved_facade(self):
         cache.clear()
@@ -92,3 +94,14 @@ def _has_yellow(image: Image.Image) -> bool:
         if red > 230 and 170 < green < 230 and blue < 90:
             return True
     return False
+
+
+def _title_left(image: Image.Image) -> int:
+    pixels = image.convert('RGB').load()
+    width, height = image.size
+    for x in range(width):
+        for y in range(160, min(height, 320)):
+            red, green, blue = pixels[x, y]
+            if red > 230 and green > 230 and blue > 230:
+                return x
+    return width
